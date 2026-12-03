@@ -150,7 +150,7 @@ function parseR(l){const f=l.split(',');return{id:f[1],rloc:f[2],role:f[3],ch:+f
 function parseP(l){const f=l.split(',');return{id:f[1],rloc:f[2],parent:f[3],rssi:+f[4],cost:+f[5],rx:+f[6],lost:+f[7],rtt:+f[8],
  miss:+f[9],att:+f[10],age:+f[11],events:+f[12],hw:+f[13],imp:+f[14],acc:+f[15],press:+f[16],htemp:+f[17],cap:+f[18],
  sw:+f[19],steps:+f[20],heel:+f[21],toe:+f[22],hr:+f[23],spo2:+f[24],skin:+f[25],post:+f[26],act:+f[27],bat:+f[28],ev:+f[29],
- last:+f[30],rep:+f[31],hist:f[32]||'0',span:+f[33]||0};}
+ last:+f[30],rep:+f[31],hist:f[32]||'0',span:+f[33]||0,role:+f[34]||0,kids:+f[35]||0,upNext:f[36]||'fffe',upRssi:+f[37]||0,relay:f[34]=='3'};}
 function pdr(rx,lost){const t=rx+lost;return t?(100*rx/t):null;}
 function recentEvent(id){for(const e of S.E){const f=e.x.split(',');if(f[1]==id&&e.age<60000&&['SOS','FALL','HEAD_IMPACT'].includes(f[2]))return f[2];}return null;}
 /* continuity: the last 60 reports, oldest left, newest right */
@@ -158,16 +158,19 @@ function hist60(p){let h;try{h=BigInt('0x'+p.hist);}catch(e){h=0n;}let cells='',
  for(let i=59;i>=0;i--){if(i>=p.span){cells+='<i class="u"></i>';continue;}valid++;
   if((h>>BigInt(i))&1n){ok++;cells+='<i class="y"></i>';}else cells+='<i class="n"></i>';}
  return{html:`<div class="strip" title="last 60 reports: green received, red missing">${cells}</div>`,pct:valid?100*ok/valid:null};}
-/* uplink tree: leader 'L', routers 'R<id>' (each router's next hop towards the leader) */
+/* uplink tree: leader 'L', routers 'R<id>' and relaying PPE nodes 'N<id>' (each one's
+ * next hop towards the leader). nodePar: a node's parent, or a relay's next hop. */
 function graph(L,R,P){
- const lid=rid(L.rloc),key={},par={},lvl={L:0},name={L:'leader'};
+ const lid=rid(L.rloc),key={},par={},lvl={L:0},name={L:'leader'},relays=P.filter(p=>p.relay);
  R.forEach(r=>{if(isRouterRloc(r.rloc))key[rid(r.rloc)]='R'+r.id;name['R'+r.id]='router '+r.id;});
+ relays.forEach(p=>{key[rid(p.rloc)]='N'+p.id;name['N'+p.id]='relay node '+p.id;});
  const keyOf=rloc=>{if(!rloc||rloc=='fffe')return null;const k=rid(rloc);return k==lid?'L':(key[k]||null);};
  R.forEach(r=>{par['R'+r.id]=keyOf(r.upNext)||'L';});
+ relays.forEach(p=>{par['N'+p.id]=keyOf(p.upNext)||'L';});
  const level=(k,d)=>{if(k in lvl)return lvl[k];if(d>8||!par[k])return 1;return lvl[k]=level(par[k],d+1)+1;};
- R.forEach(r=>level('R'+r.id,0));
+ R.forEach(r=>level('R'+r.id,0));relays.forEach(p=>level('N'+p.id,0));
  const path=k=>{const a=[];for(let i=0;k&&i<10;i++){a.push(name[k]||k);if(k=='L')break;k=par[k];}return a.join(' → ');};
- const nodePar={};P.forEach(p=>nodePar[p.id]=keyOf(p.parent));
+ const nodePar={};P.forEach(p=>nodePar[p.id]=p.relay?par['N'+p.id]:keyOf(p.parent));
  return{par,lvl,name,nodePar,path,hops:p=>{const k=nodePar[p.id];return k?lvl[k]+1:null;}};}
 function render(){
  const hubUp=lastOk&&Date.now()-lastOk<5000;
@@ -185,7 +188,8 @@ function render(){
  const hopsMax=G?Math.max(0,...P.map(p=>G.hops(p)||0)):0;
  const tiles=[['Leader',L?L.role:'-',L&&L.role=='leader'?'':'warn'],['Routers',R.length,''],['PPE nodes online',online+' / '+P.length,''],
   ['Delivery (PDR)',pd==null?'-':pd.toFixed(1)+' %',pd!=null&&pd<95?'warn':''],['Round trip (median)',rtts.length?rtts[rtts.length>>1]+' ms':'-',''],
-  ['Most radio hops',hopsMax||'-',''],['Alerts (60 s)',alerts,alerts?'bad':'']];
+  ['Most radio hops',hopsMax||'-',''],['Relaying nodes',P.filter(p=>p.relay&&p.age<STALE).length,P.some(p=>p.relay&&p.age<STALE)?'warn':''],
+  ['Alerts (60 s)',alerts,alerts?'bad':'']];
  setH($('tiles'),tiles.map(t=>`<div class="tile"><div class="k">${t[0]}</div><div class="v ${t[2]}">${esc(t[1])}</div></div>`).join(''));
  /* hop test panel: refill the router lists only when the set of routers changes */
  const rset=R.map(r=>r.id).join(',');
@@ -205,7 +209,7 @@ function render(){
  /* nodes */
  setH($('nt'),'<tr><th>Node</th><th>Path to leader</th><th>Radio hops</th><th>RSSI avg / last</th><th>Received</th><th>Lost</th><th>PDR</th><th>Last 60 reports</th><th>Round trip</th><th>ACKs missed</th><th>Attaches</th><th>Last seen</th></tr>'+
   P.map(p=>{const d=pdr(p.rx,p.lost),h=hist60(p),k=G&&G.nodePar[p.id];
-  return `<tr><td>${esc(p.id)}</td><td>${k?'node → '+esc(G.path(k)):'<span class="bad">no parent</span>'}</td><td class="n">${G&&G.hops(p)||'-'}</td>
+  return `<tr><td>${esc(p.id)}</td><td>${p.relay?`<span class="pill warn">relay · ${p.kids} child${p.kids==1?'':'ren'}</span> `:''}${k?'node → '+esc(G.path(k)):'<span class="bad">no parent</span>'}</td><td class="n">${G&&G.hops(p)||'-'}</td>
   <td class="n">${p.rssi} / ${p.last} dBm</td><td class="n">${p.rx}</td><td class="n">${p.lost}</td><td class="n">${d==null?'-':d.toFixed(1)+' %'}</td>
   <td>${h.html}</td><td class="n">${p.rtt} ms</td><td class="n">${p.miss}</td><td class="n">${p.att}</td><td class="${p.age>STALE?'bad':''}">${p.age} s</td></tr>`}).join(''));
  setH($('log'),S.E.map(e=>{const f=e.x.split(',');const bad=['SOS','FALL','HEAD_IMPACT'].includes(f[2]);
@@ -236,14 +240,16 @@ function renderCards(P,G,STALE){
   <div class="sec">Body</div><div class="grid"><span class="k">Heart rate / SpO₂</span><span>${p.hr} bpm / ${p.spo2} %</span>
   <span class="k">Skin temp</span><span>${(p.skin/100).toFixed(1)} °C</span><span class="k">Posture</span><span>${lying?'<b class="bad">LYING</b>':POST[p.post]||'?'}</span>
   <span class="k">Battery</span><span>${p.bat} %<div class="bar"><i style="width:${p.bat}%;background:${p.bat<20?'var(--bad)':'var(--ok)'}"></i></div></span></div>
-  <div class="sec">Link · ${k?'node → '+esc(G.path(k)):'no parent'}</div>
+  <div class="sec">Link · ${p.relay?`<b class="warn">relaying for ${p.kids} node${p.kids==1?'':'s'}</b> · `:''}${k?'node → '+esc(G.path(k)):'no parent'}</div>
   <div class="mute">RSSI ${p.rssi} dBm (last ${p.last}) · ${hops?hops+' radio hop'+(hops>1?'s':''):'-'} · RTT ${p.rtt} ms · every ${p.rep} ms · ${stale?'<b class="bad">stale '+p.age+' s</b>':'seen '+p.age+' s ago'}</div>
   ${h.html}<div class="mute">last 60 reports: ${h.pct==null?'-':h.pct.toFixed(0)+' % received'}</div>`);});
 }
 function drawTopo(L,R,P,G,STALE){
  const svg=$('topo');if(!L||!G){setH(svg,'');return;}
  const W=Math.max(320,svg.clientWidth||900),dy=80;
- const levels={};R.forEach(r=>{const l=G.lvl['R'+r.id]||1;(levels[l]=levels[l]||[]).push('R'+r.id);});
+ /* routers and relaying nodes are boxes, one row per level; the other nodes are circles */
+ const relays=P.filter(p=>p.relay),boxK=[...R.map(r=>'R'+r.id),...relays.map(p=>'N'+p.id)];
+ const levels={};boxK.forEach(k=>{const l=G.lvl[k]||1;(levels[l]=levels[l]||[]).push(k);});
  const maxL=Math.max(0,...Object.keys(levels).map(Number));
  const pos={L:{x:W/2,y:30}};
  Object.keys(levels).forEach(l=>{const a=levels[l];a.forEach((k,i)=>pos[k]={x:Math.round(W*(i+1)/(a.length+1)),y:30+l*dy});});
@@ -252,7 +258,8 @@ function drawTopo(L,R,P,G,STALE){
   if(t)lab+=`<text class="lbl" x="${Math.round((a.x+b.x)/2)+4}" y="${Math.round((a.y+b.y)/2)-3}">${esc(t)}</text>`;};
  if(L.chain){const b=pos['R'+L.rb];if(b){line(pos.L,b,'cut','');lab+=`<text class="lbl" x="${Math.round((pos.L.x+b.x)/2)}" y="${Math.round((pos.L.y+b.y)/2)+14}" style="fill:var(--bad)">cut (hop test)</text>`;}}
  R.forEach(r=>{const k='R'+r.id,p=pos[G.par[k]]||pos.L;line(p,pos[k],'up',r.upRssi?r.upRssi+'':'');});
- const kids={};P.forEach(p=>{const k=G.nodePar[p.id]||'?';(kids[k]=kids[k]||[]).push(p);});
+ relays.forEach(n=>{const k='N'+n.id,p=pos[G.par[k]]||pos.L;line(p,pos[k],'up',n.upRssi?n.upRssi+'':'');});
+ const kids={};P.forEach(p=>{if(p.relay)return;const k=G.nodePar[p.id]||'?';(kids[k]=kids[k]||[]).push(p);});
  let nodesSvg='';
  Object.keys(kids).forEach(k=>{const g=pos[k],list=kids[k];
   list.forEach((p,i)=>{const x=Math.round((g?g.x:W-40)+(i-(list.length-1)/2)*60),y=ny;
@@ -261,6 +268,7 @@ function drawTopo(L,R,P,G,STALE){
    nodesSvg+=`<circle cx="${x}" cy="${y}" r="14" fill="${bad?'#dc2626':stale?'#9ca3af':'#16a34a'}"/><text x="${x}" y="${y+28}" text-anchor="middle">${esc(p.id)}</text>`;});});
  let boxes=`<rect x="${pos.L.x-50}" y="${pos.L.y-13}" width="100" height="26" rx="6" fill="#2563eb"/><text class="wt" x="${pos.L.x}" y="${pos.L.y+4}" text-anchor="middle">Leader ${esc(L.id)}</text>`;
  R.forEach(r=>{const q=pos['R'+r.id];boxes+=`<rect x="${q.x-50}" y="${q.y-13}" width="100" height="26" rx="6" fill="${r.age>STALE?'#9ca3af':'#0f766e'}"/><text class="wt" x="${q.x}" y="${q.y+4}" text-anchor="middle">Router ${esc(r.id)}</text>`;});
+ relays.forEach(n=>{const q=pos['N'+n.id],bad=recentEvent(n.id)||n.post==2;boxes+=`<rect x="${q.x-50}" y="${q.y-13}" width="100" height="26" rx="13" fill="${bad?'#dc2626':n.age>STALE?'#9ca3af':'#b45309'}"/><text class="wt" x="${q.x}" y="${q.y+4}" text-anchor="middle">Relay ${esc(n.id)}</text>`;});
  if(svg.getAttribute('height')!=String(H))svg.setAttribute('height',H);
  const vb=`0 0 ${W} ${H}`;if(svg.getAttribute('viewBox')!==vb)svg.setAttribute('viewBox',vb);
  setH(svg,s+lab+boxes+nodesSvg);
